@@ -3,16 +3,13 @@ import fs from "node:fs";
 const CFG = {
   MAX_PER_DAY: 70,
   MAX_PER_RUN: 8,
-  MAX_FOLLOWERS: 15,        // alert only if followers are LESS than this
-  MAX_HOLDERS: 2,           // real wallets only (curve and pool vaults ignored)
-  MIN_TOP_HOLDER_USD: 50,
+  MAX_HOLDERS: 2,           // real wallets only (1 or 2). Curve and pool vaults are ignored
+  MIN_TOP_HOLDER_USD: 2,    // biggest wallet must hold at least this much
   MAX_TOKEN_ACCOUNTS: 6,
   MAX_GECKO_INFO: 15,       // GeckoTerminal token lookups per run (backup source only)
   MAX_DEEP: 10,             // holder checks per run
   ONLY_PUMP: true,
-  UNKNOWN_FOLLOWERS: "send", // "send" (flagged) or "skip"
   KEEP_SEEN: 3000,
-  KEEP_HANDLES: 1500,
   WARN_EVERY_HOURS: 6,
 };
 
@@ -25,28 +22,11 @@ if (!TG_TOKEN || !TG_CHAT || !HELIUS_KEY) {
   process.exit(1);
 }
 
-const UA = "pumpfun-x-scanner/6.0";
+const UA = "pumpfun-no-x-scanner/1.0";
 const GT = "https://api.geckoterminal.com/api/v2/networks/solana";
 const GT_ACCEPT = "application/json;version=20230302";
 const SYSTEM_PROGRAM = "11111111111111111111111111111111";
 const EXCLUDE_OWNERS = new Set([SYSTEM_PROGRAM, "1nc1nerator11111111111111111111111111111111"]);
-
-const PROJECT_WORDS = [
-  "platform","protocol","infrastructure","ecosystem","defi","dex","dao",
-  "launchpad","marketplace","staking","yield","liquidity","bridge","wallet",
-  "sdk","api","framework","toolkit","tool","tools","dashboard","analytics",
-  "bot","bots","saas","app","dapp","game","games","gaming","rpg","p2e","nft",
-  "nfts","roadmap","whitepaper","utility","tokenomics","revenue","product",
-  "building","developers","ai agent","ai agents","agentic","automation",
-  "rwa","depin","web3","blockchain","smart contract","smart contracts",
-];
-const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-const PROJECT_RE = new RegExp("\\b(" + PROJECT_WORDS.map(escRe).join("|") + ")\\b", "i");
-const isProject = (t) => PROJECT_RE.test(t || "");
-
-const RESERVED = new Set(["home","i","intent","share","search","hashtag",
-  "explore","settings","login","signup","tos","privacy","messages",
-  "notifications","compose","about"]);
 
 const isAddr = (s) => /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(s || "");
 const esc = (s) => String(s ?? "").replace(/&/g, "&amp;")
@@ -64,28 +44,20 @@ st.count = Number(st.count) || 0;
 st.lastWarn = Number(st.lastWarn) || 0;
 st.tries = st.tries && typeof st.tries === "object" && !Array.isArray(st.tries) ? st.tries : {};
 const seen = new Set(Array.isArray(st.seen) ? st.seen : []);
-const handles = new Set(Array.isArray(st.handles) ? st.handles : []);
 
 function save() {
   st.seen = [...seen].slice(-CFG.KEEP_SEEN);
-  st.handles = [...handles].slice(-CFG.KEEP_HANDLES);
   st.tries = Object.fromEntries(Object.entries(st.tries).slice(-200));
   fs.writeFileSync(STATE_FILE, JSON.stringify(st));
 }
 
 // ---------- helpers ----------
-function xHandle(url) {
+// True if the link points to X / Twitter in any form (profile, community, post)
+function isXLink(url) {
   try {
-    const u = new URL(url);
-    const host = u.hostname.replace(/^(www\.|mobile\.)/, "").toLowerCase();
-    if (host !== "x.com" && host !== "twitter.com") return null;
-    const parts = u.pathname.split("/").filter(Boolean);
-    if (parts.length !== 1) return null;
-    const h = parts[0];
-    if (!/^[A-Za-z0-9_]{1,15}$/.test(h)) return null;
-    if (RESERVED.has(h.toLowerCase())) return null;
-    return h.toLowerCase();
-  } catch { return null; }
+    const host = new URL(url).hostname.replace(/^(www\.|mobile\.)/, "").toLowerCase();
+    return host === "x.com" || host === "twitter.com" || host === "t.co";
+  } catch { return false; }
 }
 
 async function getJson(url, opts = {}) {
@@ -129,15 +101,10 @@ async function fromDex() {
   const cands = [];
   for (const p of r.data.slice(0, 60)) {
     if (!p || p.chainId !== "solana" || typeof p.tokenAddress !== "string") continue;
-    let handle = null;
-    if (Array.isArray(p.links)) {
-      for (const l of p.links) {
-        const h = xHandle(l?.url);
-        if (h) { handle = h; break; }
-      }
-    }
+    // Skip any token that has an X / Twitter link
+    if (Array.isArray(p.links) && p.links.some((l) => isXLink(l?.url))) continue;
     cands.push({
-      addr: p.tokenAddress, handle,
+      addr: p.tokenAddress,
       desc: typeof p.description === "string" ? p.description : "",
       url: typeof p.url === "string" ? p.url : "https://dexscreener.com/solana/" + p.tokenAddress,
       needInfo: false, src: "dex",
@@ -156,42 +123,23 @@ async function fromGecko() {
     const id = row?.relationships?.base_token?.data?.id;
     if (typeof id !== "string") continue;
     const addr = id.replace(/^solana_/, "");
-    cands.push({ addr, handle: null, desc: "", url: "https://pump.fun/coin/" + addr,
+    cands.push({ addr, desc: "", url: "https://pump.fun/coin/" + addr,
       needInfo: true, src: "gecko" });
   }
   return { ok: true, cands: cands.reverse() };
 }
 
+// Returns { hasX, desc } or { error, status }
 async function geckoInfo(addr) {
   const r = await getJson(GT + "/tokens/" + addr + "/info", { headers: { accept: GT_ACCEPT } });
   if (!r.ok) {
-    if (r.status === 404) return { handle: null, desc: "" };
+    if (r.status === 404) return { hasX: false, desc: "" };
     return { error: true, status: r.status };
   }
   const a = r.data?.data?.attributes;
-  if (!a) return { handle: null, desc: "" };
-  let handle = null;
+  if (!a) return { hasX: false, desc: "" };
   const t = typeof a.twitter_handle === "string" ? a.twitter_handle.trim() : "";
-  if (t) {
-    handle = t.includes("/") ? xHandle(t)
-      : (/^@?[A-Za-z0-9_]{1,15}$/.test(t) ? t.replace(/^@/, "").toLowerCase() : null);
-    if (handle && RESERVED.has(handle)) handle = null;
-  }
-  return { handle, desc: typeof a.description === "string" ? a.description : "" };
-}
-
-// ---------- X followers ----------
-async function getFollowers(handle) {
-  const res = await fetch("https://api.fxtwitter.com/" + handle, {
-    headers: { accept: "application/json", "user-agent": UA },
-    signal: AbortSignal.timeout(10000),
-  });
-  if (res.status === 404) return { gone: true };
-  if (!res.ok) throw new Error("FxTwitter HTTP " + res.status);
-  const data = await res.json();
-  const u = data?.user;
-  if (!u || typeof u.followers !== "number") throw new Error("FxTwitter bad format");
-  return { followers: u.followers, bio: typeof u.description === "string" ? u.description : "" };
+  return { hasX: t.length > 0, desc: typeof a.description === "string" ? a.description : "" };
 }
 
 // ---------- holders (Helius) ----------
@@ -252,6 +200,7 @@ async function getPrice(mint, preferGecko) {
 }
 
 // Counts only real wallets (System-Program owned). Curve and pool vaults are ignored.
+// Passes when there are 1 or 2 real wallets and the biggest one holds >= MIN_TOP_HOLDER_USD.
 async function checkHolders(mint, preferGecko) {
   const big = await rpc("getTokenLargestAccounts", [mint, { commitment: "confirmed" }]);
   const accts = (Array.isArray(big?.value) ? big.value : []).filter((a) => Number(a.amount) > 0);
@@ -288,7 +237,7 @@ async function checkHolders(mint, preferGecko) {
     bal[o] = (bal[o] || 0) + amt;
   });
   const n = Object.keys(bal).length;
-  if (n === 0 || n > CFG.MAX_HOLDERS) return { pass: false, holders: n };
+  if (n < 1 || n > CFG.MAX_HOLDERS) return { pass: false, holders: n };
 
   const price = await getPrice(mint, preferGecko);
   if (price === null) return { pass: false, noPrice: true, holders: n };
@@ -328,7 +277,7 @@ async function main() {
     if (CFG.ONLY_PUMP && !addr.endsWith("pump")) continue;
     checked++;
 
-    let handle = c.handle, desc = c.desc;
+    let desc = c.desc;
     if (c.needInfo) {
       if (geckoCalls >= CFG.MAX_GECKO_INFO) continue;
       geckoCalls++;
@@ -338,34 +287,8 @@ async function main() {
         if (info.status === 429) { console.log("GeckoTerminal rate limit, stopping"); break; }
         continue;
       }
-      if (!info.handle) {
-        const k = "i:" + addr;
-        const n = (st.tries[k] || 0) + 1;
-        if (n >= 2) { seen.add(addr); delete st.tries[k]; } else st.tries[k] = n;
-        continue;
-      }
-      handle = info.handle; desc = info.desc || "";
-    }
-
-    if (!handle || handles.has(handle)) { seen.add(addr); continue; }
-    if (isProject(desc)) { seen.add(addr); continue; }
-
-    let followers = null, bio = "";
-    try {
-      await sleep(300);
-      const r = await getFollowers(handle);
-      if (r.gone) { handles.add(handle); seen.add(addr); continue; }
-      followers = r.followers; bio = r.bio;
-    } catch {
-      const n = (st.tries[addr] || 0) + 1;
-      st.tries[addr] = n;
-      if (n < 3) continue;
-      if (CFG.UNKNOWN_FOLLOWERS === "skip") { seen.add(addr); delete st.tries[addr]; continue; }
-    }
-
-    if (followers !== null) {
-      if (followers >= CFG.MAX_FOLLOWERS) { handles.add(handle); seen.add(addr); continue; }
-      if (isProject(bio)) { handles.add(handle); seen.add(addr); continue; }
+      if (info.hasX) { seen.add(addr); continue; } // has an X account, reject
+      desc = info.desc || "";
     }
 
     if (deep >= CFG.MAX_DEEP) continue; // retry next run
@@ -388,24 +311,21 @@ async function main() {
     }
     if (!hold.pass) { seen.add(addr); continue; }
 
-    const tag = c.src === "dex" ? "New memecoin candidate" : "New memecoin candidate (pump.fun launch)";
+    const tag = c.src === "dex" ? "New memecoin (no X account)" : "New memecoin (no X account, pump.fun launch)";
     const lines = [
       `🆕 <b>${tag}</b>`,
       `CA: <code>${esc(addr)}</code>`,
-      `X: https://x.com/${handle}`,
-      followers === null ? "⚠️ Followers: unknown (check manually)" : `Followers: ${followers}`,
-      `Holders: ${hold.holders} | Top holder: $${hold.topUsd.toFixed(0)}`,
+      `Holders: ${hold.holders} | Top holder: $${hold.topUsd.toFixed(2)}`,
       `Chart: ${esc(c.url || "")}`,
     ];
-    if (bio) lines.push("", "Bio: " + esc(bio.slice(0, 120)));
     if (desc) lines.push("", esc(desc.slice(0, 200)));
 
     // Reserve first, then send, so a failed save never causes duplicate alerts.
-    seen.add(addr); handles.add(handle); st.count++; delete st.tries[addr];
+    seen.add(addr); st.count++; delete st.tries[addr];
     save();
     const ok = await tg(lines.join("\n"));
     if (!ok) {
-      seen.delete(addr); handles.delete(handle); st.count--;
+      seen.delete(addr); st.count--;
       break;
     }
     sent++;
