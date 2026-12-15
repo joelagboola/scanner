@@ -15,6 +15,8 @@ const CFG = {
   MAX_AGE_MIN: 180,         // ignore pools older than this many minutes
   RETRY_MAX: 4,             // how many runs a token gets another chance (for example creator has not bought yet)
   ONLY_PUMP: true,          // only tokens whose address ends with "pump"
+  SKIP_MAYHEM: true,        // skip Mayhem Mode coins (they launch with 2 billion supply instead of 1 billion)
+  NORMAL_SUPPLY_MAX: 1050000000, // a normal pump.fun coin never has more than 1 billion tokens
   UNKNOWN_X: "send",        // if the X check keeps failing: "send" (flagged) or "skip"
   USE_DEX_FALLBACK: true,   // if GeckoTerminal is down, use DexScreener instead
   MAX_RUN_SECONDS: 240,     // the run stops itself after this long, so it never hangs
@@ -44,6 +46,13 @@ const GT_ROOT = "https://api.geckoterminal.com/api/v2";
 const GT_ACCEPT = "application/json;version=20230302";
 const SYSTEM_PROGRAM = "11111111111111111111111111111111";
 const EXCLUDE_OWNERS = new Set([SYSTEM_PROGRAM, "1nc1nerator11111111111111111111111111111111"]);
+
+// Pump.fun's Mayhem Mode AI agent wallet(s), from pump.fun/docs/mayhem-mode.
+// Backup check: if one of these holds the token, it is a Mayhem coin.
+// If pump.fun ever adds more agent wallets, paste them in here.
+const MAYHEM_WALLETS = new Set([
+  "BwWK17cbHxwWBKZkUYvzxLcNQ1YVyaFezduWbtm2de6s",
+]);
 
 const isAddr = (s) => /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(s || "");
 const esc = (s) => String(s ?? "").replace(/&/g, "&amp;")
@@ -76,7 +85,7 @@ function save() {
 // Counters for this run (shown in the log and in the "alive" message)
 const stats = {
   pools: 0, notPump: 0, tooOld: 0, deferred: 0, checked: 0,
-  tooManyHolders: 0, noWallet: 0, lowTop: 0, noPrice: 0,
+  mayhem: 0, tooManyHolders: 0, noWallet: 0, lowTop: 0, noPrice: 0,
   hasX: 0, xErr: 0, rpcErr: 0, gaveUp: 0, passed: 0, sent: 0,
 };
 
@@ -297,6 +306,14 @@ async function getPrice(mint, known) {
   throw new Error("price lookup failed");
 }
 
+// Mayhem Mode coins are created with 2 billion tokens (normal coins have 1 billion).
+async function isMayhemSupply(mint) {
+  const r = await rpc("getTokenSupply", [mint, { commitment: "confirmed" }]);
+  const v = r?.value;
+  const supply = parseFloat(v?.uiAmountString ?? v?.uiAmount ?? "0") || 0;
+  return supply > CFG.NORMAL_SUPPLY_MAX;
+}
+
 // Counts only real wallets (owned by the System Program).
 // Curve and pool vaults are ignored.
 // Result: pass, or a "hard" fail (never retry) or a "soft" fail (try again next run).
@@ -320,6 +337,9 @@ async function checkHolders(mint, knownPrice) {
   });
   const owners = [...new Set(ownerOf.filter(Boolean))];
   if (!owners.length) return { pass: false, soft: true, reason: "noWallet", holders: 0 };
+  if (CFG.SKIP_MAYHEM && owners.some((o) => MAYHEM_WALLETS.has(o))) {
+    return { pass: false, soft: false, reason: "mayhem", holders: 0 };
+  }
 
   const oi = await rpc("getMultipleAccounts", [
     owners, { encoding: "base64", dataSlice: { offset: 0, length: 0 }, commitment: "confirmed" }]);
@@ -421,7 +441,11 @@ async function run() {
     // ----- Step 1: holders (cheap and very selective, so it goes first) -----
     let hold;
     try {
-      hold = await checkHolders(addr, c.price);
+      if (CFG.SKIP_MAYHEM && (await isMayhemSupply(addr))) {
+        hold = { pass: false, soft: false, reason: "mayhem" }; // 2 billion supply = Mayhem coin
+      } else {
+        hold = await checkHolders(addr, c.price);
+      }
     } catch (e) {
       const msg = mask(e && e.message ? e.message : "error").slice(0, 100);
       console.log("Holder check error:", msg);
@@ -499,7 +523,7 @@ async function heartbeat() {
   if (Date.now() - st.lastBeat < CFG.HEARTBEAT_HOURS * 3600000) return;
   const msg = `💓 Scanner alive. Last run: ${stats.pools} pools seen, ${stats.checked} checked, ` +
     `${stats.sent} sent. Alerts today: ${st.count}. ` +
-    `Dropped: ${stats.hasX} had X, ${stats.tooManyHolders} too many holders, ` +
+    `Dropped: ${stats.mayhem} mayhem, ${stats.hasX} had X, ${stats.tooManyHolders} too many holders, ` +
     `${stats.lowTop} low top holder, ${stats.noWallet} no wallet yet.`;
   if (await tg(msg)) st.lastBeat = Date.now();
 }
